@@ -15,6 +15,22 @@ import threading
 import time
 from datetime import datetime, timezone
 
+# Allow both `python main.py` (direct run) and package imports. Running a module
+# with relative imports directly fails, so register the project folder as a
+# temporary package and load this same file through that package.
+if __package__ in (None, "") and __name__ == "__main__":
+    import importlib
+    import pathlib
+    import types
+
+    _pkg_name = "_order_flow_scalper_runtime"
+    _pkg = types.ModuleType(_pkg_name)
+    _pkg.__path__ = [str(pathlib.Path(__file__).resolve().parent)]
+    _pkg.__package__ = _pkg_name
+    sys.modules[_pkg_name] = _pkg
+    importlib.import_module(f"{_pkg_name}.main").main()
+    raise SystemExit(0)
+
 from . import config
 from .mt5_connector import MT5Connector
 from .data_puller import DataPuller
@@ -73,14 +89,25 @@ class OrderFlowScalper:
         # 3. Build components
         self.puller = DataPuller(config.SYMBOL)
         self.risk = RiskManager()
-        self.executor = Executor(spec)
         self.journal = Journal()
+        self.executor = Executor(spec, journal=self.journal, risk_mgr=self.risk)
 
         # Reset risk for today
         acct = self.connector.get_account_state()
         self.risk.reset_day(acct.balance)
         log.info("Account: balance=%.2f  equity=%.2f  leverage=%d",
                  acct.balance, acct.equity, acct.leverage)
+
+        # Warn early when the configured tick-sized stop is inside the spread.
+        # Orders with such a stop are rejected by MT5 (invalid stops).
+        spread_points = int(getattr(spec, "spread", 0) or 0)
+        if spread_points >= config.STOP_TICKS:
+            log.warning(
+                "Current spread %d points >= STOP_TICKS %d. A %d-tick stop is "
+                "inside the spread, so entries will be rejected until the stop "
+                "is wider than the spread or the symbol/spread changes.",
+                spread_points, config.STOP_TICKS, config.STOP_TICKS,
+            )
 
         # 4. Build scanner
         self.scanner = Scanner(
@@ -135,13 +162,12 @@ class OrderFlowScalper:
                 if self.executor.has_open_positions():
                     tick = self.puller.get_current_tick()
                     if tick:
-                        from .delta import DeltaEngine
                         delta_reversing = False
                         for pos in self.executor.get_positions():
                             if self.scanner.delta_engine.is_delta_reversing(pos.direction):
                                 delta_reversing = True
                                 break
-                        self.executor.manage_positions(tick.bid, delta_reversing)
+                        self.executor.manage_positions(tick, delta_reversing)
             except Exception as e:
                 log.exception("[Manager] Error: %s", e)
             self._shutdown.wait(timeout=config.TICK_POLL_INTERVAL_MS / 1000.0)

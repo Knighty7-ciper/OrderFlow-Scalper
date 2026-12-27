@@ -108,15 +108,46 @@ class LiquidityDeltaProfiler:
         self.health_decay_rate = 2  # % health lost per bar
         self.delta_threshold = 40  # Min delta for signal confirmation
 
-    def process_bar(self, bar_dict: dict, delta_up: int = 0, delta_down: int = 0) -> None:
+    def reset(self) -> None:
+        """Clear zones and bars before a fresh history load."""
+        self.zones = []
+        self.bars = []
+
+    def process_footprint_bars(self, fp_bars) -> None:
+        """Rebuild LDP state from the rolling footprint window.
+
+        The live scanner passes a fresh window of M1 footprint bars each cycle.
+        A streaming pivot needs future bars to the right, so we first build all
+        bars, then find pivots with the full window, and finally replay touches
+        for each zone after its formation bar.
         """
-        Process a new bar with delta info.
-        
-        Args:
-            bar_dict: {"time": str, "open": float, "high": float, "low": float, "close": float, "volume": int}
-            delta_up: Number of aggressive buy ticks
-            delta_down: Number of aggressive sell ticks
-        """
+        self.reset()
+        for fp in fp_bars:
+            volume = int(round(fp.total_buy_vol + fp.total_sell_vol))
+            self._append_bar(
+                {
+                    "time": str(fp.bar_time),
+                    "open": float(fp.bar_open),
+                    "high": float(fp.bar_high),
+                    "low": float(fp.bar_low),
+                    "close": float(fp.bar_close),
+                    "volume": volume,
+                },
+                delta_up=int(round(fp.total_buy_vol)),
+                delta_down=int(round(fp.total_sell_vol)),
+            )
+
+        for idx in range(len(self.bars)):
+            self._detect_zones(idx)
+
+        for zone in self.zones:
+            zone.health = 100
+            zone.touched_count = 0
+            zone.right = zone.left
+            for bar in self.bars[zone.left + 1:]:
+                self._update_zone(zone, bar)
+
+    def _append_bar(self, bar_dict: dict, delta_up: int = 0, delta_down: int = 0) -> None:
         index = len(self.bars)
         ldp_bar = LDPBar(
             index=index,
@@ -129,40 +160,47 @@ class LiquidityDeltaProfiler:
             delta_up=delta_up,
             delta_down=delta_down,
         )
-
-        # Calculate cumulative delta
         if self.bars:
             ldp_bar.cumulative_delta = self.bars[-1].cumulative_delta + ldp_bar.delta
         else:
             ldp_bar.cumulative_delta = ldp_bar.delta
-
         self.bars.append(ldp_bar)
 
+    def process_bar(self, bar_dict: dict, delta_up: int = 0, delta_down: int = 0) -> None:
+        """
+        Process a new bar with delta info.
+
+        Args:
+            bar_dict: {"time": str, "open": float, "high": float, "low": float, "close": float, "volume": int}
+            delta_up: Number of aggressive buy ticks
+            delta_down: Number of aggressive sell ticks
+        """
+        index = len(self.bars)
+        self._append_bar(bar_dict, delta_up=delta_up, delta_down=delta_down)
+        current_bar = self.bars[-1]
+
         # Update existing zones (health decay, right edge, touch count)
-        self._update_zones(ldp_bar)
+        self._update_zones(current_bar)
 
         # Detect new zones if we have enough bars
         if len(self.bars) >= self.pivot_lookback:
             self._detect_zones(index)
 
+    def _update_zone(self, zone: LiquidityZone, current_bar: LDPBar) -> None:
+        """Update one zone with a later bar."""
+        if zone.low <= current_bar.low and zone.high >= current_bar.high:
+            zone.touched_count += 1
+        if zone.low <= current_bar.close <= zone.high:
+            zone.right = current_bar.index
+        if current_bar.close > zone.high:
+            zone.health = max(0, zone.health - self.health_decay_rate)
+        elif current_bar.close < zone.low:
+            zone.health = max(0, zone.health - self.health_decay_rate)
+
     def _update_zones(self, current_bar: LDPBar) -> None:
         """Update all existing zones with new bar data"""
         for zone in self.zones:
-            # Check if price touched this zone
-            if zone.low <= current_bar.low and zone.high >= current_bar.high:
-                zone.touched_count += 1
-
-            # Update right edge (last bar touching zone)
-            if zone.low <= current_bar.close <= zone.high:
-                zone.right = current_bar.index
-
-            # Decay health if price moved away
-            if current_bar.close > zone.high:
-                # Price is above zone (for BSL, this is good)
-                zone.health = max(0, zone.health - self.health_decay_rate)
-            elif current_bar.close < zone.low:
-                # Price is below zone (for SSL, this is good)
-                zone.health = max(0, zone.health - self.health_decay_rate)
+            self._update_zone(zone, current_bar)
 
     def _detect_zones(self, current_index: int) -> None:
         """
@@ -255,6 +293,9 @@ class LiquidityDeltaProfiler:
                 active.append(zone)
         return active
 
+    def _valid_index(self, current_index: int) -> bool:
+        return bool(self.bars) and 0 <= current_index < len(self.bars)
+
     def detect_absorption(self, current_index: int, min_delta: int = 40) -> List[Tuple[LiquidityZone, LDPSignalType]]:
         """
         Detect ABS (absorption) signals.
@@ -266,7 +307,7 @@ class LiquidityDeltaProfiler:
         """
         signals = []
         
-        if current_index < 3:
+        if not self._valid_index(current_index) or current_index < 3:
             return signals
 
         current_bar = self.bars[current_index]
@@ -388,6 +429,8 @@ class LiquidityDeltaProfiler:
         """
         Get ALL LDP signals for current bar (ABS + EXH + DIV + REJ).
         """
+        if not self._valid_index(current_index):
+            return []
         all_signals = []
         all_signals.extend(self.detect_absorption(current_index))
         all_signals.extend(self.detect_exhaustion(current_index))

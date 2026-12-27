@@ -2,7 +2,10 @@
 MT5 Connector — Connection lifecycle, symbol info, account info.
 Handles initialize / login / shutdown and DOM subscription.
 """
-import MetaTrader5 as mt5
+try:
+    import MetaTrader5 as mt5
+except ImportError:
+    mt5 = None
 import logging
 from dataclasses import dataclass
 from typing import Optional
@@ -25,6 +28,8 @@ class SymbolSpec:
     volume_step: float    # lot step
     trade_contract_size: float
     spread: int
+    stops_level: int = 0     # minimum stop distance in points
+    filling_mode: int = 0    # bitmask: 1=FOK, 2=IOC; otherwise RETURN
 
 
 @dataclass
@@ -55,6 +60,13 @@ class MT5Connector:
     # ── Connection ─────────────────────────────────
     def connect(self) -> bool:
         """Initialize MT5 terminal and log in."""
+        if mt5 is None:
+            log.error(
+                "MetaTrader5 package is not installed. On Windows run: "
+                "pip install MetaTrader5 pandas numpy"
+            )
+            return False
+
         kwargs = {"timeout": config.MT5_TIMEOUT}
         if config.MT5_PATH:
             kwargs["path"] = config.MT5_PATH
@@ -92,7 +104,7 @@ class MT5Connector:
         # Pull symbol specs & account
         self.symbol_spec = self._load_symbol_spec()
         self.account = self._load_account()
-        if self.symbol_spec is None:
+        if self.symbol_spec is None or self.account is None:
             self.disconnect()
             return False
 
@@ -155,6 +167,8 @@ class MT5Connector:
             volume_step=info.volume_step,
             trade_contract_size=info.trade_contract_size,
             spread=info.spread,
+            stops_level=int(getattr(info, "trade_stops_level", 0) or 0),
+            filling_mode=int(getattr(info, "filling_mode", 0) or 0),
         )
 
     # ── Account ────────────────────────────────────

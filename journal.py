@@ -9,10 +9,13 @@ from dataclasses import dataclass, field, asdict
 from datetime import datetime, timezone
 from typing import List, Optional
 
+from . import config
+
 log = logging.getLogger(__name__)
 
-JOURNAL_DIR = os.path.join(os.path.dirname(__file__), "..", "journal_output")
-JOURNAL_CSV = os.path.join(JOURNAL_DIR, "trades.csv")
+# Keep the journal in the project root so it is easy to find after a demo run.
+JOURNAL_DIR = os.path.dirname(os.path.abspath(__file__))
+JOURNAL_CSV = os.path.join(JOURNAL_DIR, config.JOURNAL_CSV)
 
 CSV_FIELDS = [
     "trade_id",

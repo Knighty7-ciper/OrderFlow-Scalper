@@ -6,3 +6,7 @@ __pycache__/
 .env
 .vscode/
 .ruff_cache/
+backtest_data/
+backtest_results/
+trade_journal.csv
+journal_output/

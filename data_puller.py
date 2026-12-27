@@ -2,7 +2,10 @@
 Data Puller — Fresh tick data, OHLCV bars, and DOM snapshots from MT5.
 All data is pulled on-demand, never cached stale.
 """
-import MetaTrader5 as mt5
+try:
+    import MetaTrader5 as mt5
+except ImportError:  # Keep the module importable for tests/backtests on Linux.
+    mt5 = None
 import numpy as np
 import pandas as pd
 import logging
@@ -188,7 +191,7 @@ class DataPuller:
 
     def pull_daily_bars(self, count: int = 10) -> Optional[BarData]:
         """Pull recent daily bars for key level computation."""
-        return self.pull_bars(timeframe=mt5.TIMEFRAME_D1, count=count)
+        return self.pull_bars(timeframe=config.TIMEFRAME_D1, count=count)
 
     def pull_bars_range(
         self,

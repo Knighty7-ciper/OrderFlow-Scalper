@@ -4,7 +4,6 @@ All tunable parameters in one place.
 """
 from dataclasses import dataclass, field
 from typing import List, Tuple
-import MetaTrader5 as mt5
 
 
 # ─────────────────────────────────────────────
@@ -21,9 +20,17 @@ MT5_TIMEOUT: int = 10_000  # ms
 # ─────────────────────────────────────────────
 SYMBOL: str = "BTCUSDm"  # Change to your broker's symbol name
 IS_CRYPTO: bool = True   # True = skip killzone/dead-zone checks (crypto trades 24/7)
-TIMEFRAME_PRIMARY = mt5.TIMEFRAME_M1  # 1-minute bars
-TIMEFRAME_CONTEXT = mt5.TIMEFRAME_M5  # 5-minute context bars
-TIMEFRAME_DAILY = mt5.TIMEFRAME_D1
+# MetaTrader 5 timeframe values. Kept as plain numbers so config can be
+# imported for tests and backtests without the Windows-only MetaTrader5 package.
+TIMEFRAME_M1 = 1
+TIMEFRAME_M5 = 5
+TIMEFRAME_D1 = 16408
+TIMEFRAME_PRIMARY = TIMEFRAME_M1  # 1-minute bars
+TIMEFRAME_CONTEXT = TIMEFRAME_M5  # 5-minute context bars
+TIMEFRAME_DAILY = TIMEFRAME_D1
+
+# Session clock. Session windows in session_config.py are New York local time.
+SESSION_TIMEZONE: str = "America/New_York"
 
 # ─────────────────────────────────────────────
 # TICK FLAGS (bitmask values from MT5)
@@ -115,6 +122,7 @@ PROFILE_REBUILD_SECS: int = 60  # rebuild volume profile every 60s
 MAGIC_NUMBER: int = 240001  # EA identifier for our orders
 DEVIATION: int = 5  # max slippage in points
 DRY_RUN: bool = True  # True = no real orders, just log signals
+PAPER_COMMISSION_PER_LOT: float = 0.0  # per side, used only by DRY_RUN P&L
 
 # ─────────────────────────────────────────────
 # JOURNAL

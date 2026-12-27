@@ -7,6 +7,7 @@ import logging
 from dataclasses import dataclass, field
 from datetime import datetime, timezone, time
 from typing import List, Optional, Tuple
+from zoneinfo import ZoneInfo
 
 from . import config
 
@@ -35,12 +36,30 @@ class RiskManager:
     def __init__(self):
         self._trades_today: List[TradeResult] = []
         self._starting_balance: float = 0.0
+        self._trading_day = None
 
-    def reset_day(self, starting_balance: float):
-        """Call at start of each trading day."""
+    def reset_day(self, starting_balance: float, current_time: datetime = None):
+        """Reset daily counters for a new trading day."""
         self._trades_today.clear()
         self._starting_balance = starting_balance
+        self._trading_day = self._utc_day(current_time)
         log.info("Risk manager reset — starting balance: %.2f", starting_balance)
+
+    def _utc_day(self, current_time: datetime = None):
+        t = current_time or datetime.now(timezone.utc)
+        if t.tzinfo is None:
+            t = t.replace(tzinfo=timezone.utc)
+        return t.astimezone(timezone.utc).date()
+
+    def _ensure_day(self, current_time: datetime = None):
+        """Roll daily counters automatically when the UTC date changes."""
+        day = self._utc_day(current_time)
+        if self._trading_day is None:
+            self._trading_day = day
+        elif day != self._trading_day:
+            self._trades_today.clear()
+            self._trading_day = day
+            log.info("Risk manager rolled to a new UTC day (%s)", day)
 
     # ── Position Sizing ────────────────────────────
     def calculate_position_size(
@@ -91,6 +110,8 @@ class RiskManager:
         Master check: can we take a new trade right now?
         Returns (allowed, reason).
         """
+        self._ensure_day(current_time)
+
         # Check consecutive losses
         consec = self._consecutive_losses()
         if consec >= config.MAX_CONSECUTIVE_LOSSES:
@@ -134,8 +155,9 @@ class RiskManager:
         return passes, round(rr, 2)
 
     # ── Record Trade Result ────────────────────────
-    def record_trade(self, pnl: float, risk_amount: float):
+    def record_trade(self, pnl: float, risk_amount: float, current_time: datetime = None):
         """Log a completed trade for daily tracking."""
+        self._ensure_day(current_time)
         r_mult = pnl / risk_amount if risk_amount != 0 else 0.0
         result = TradeResult(
             pnl=pnl,
@@ -174,33 +196,27 @@ class RiskManager:
 
     # ── Killzone / Dead Zone ───────────────────────
     @staticmethod
-    def is_in_killzone(dt: datetime) -> bool:
-        """
-        Check if current time falls within any defined killzone.
-        Times in config are EST; we convert dt (expected UTC) to EST.
-        """
-        est_offset = -5  # EST = UTC-5 (simplification; DST not handled)
-        est_hour = (dt.hour + est_offset) % 24
-        est_minute = dt.minute
+    def _to_new_york(dt: datetime) -> datetime:
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(ZoneInfo(config.SESSION_TIMEZONE))
 
-        est_minutes_total = est_hour * 60 + est_minute
-
+    @classmethod
+    def is_in_killzone(cls, dt: datetime) -> bool:
+        """Check if UTC time falls within a defined New York-time killzone."""
+        local = cls._to_new_york(dt)
+        minutes = local.hour * 60 + local.minute
         for h_start, m_start, h_end, m_end in config.KILLZONES:
             kz_start = h_start * 60 + m_start
             kz_end = h_end * 60 + m_end
-            if kz_start <= est_minutes_total < kz_end:
+            if kz_start <= minutes < kz_end:
                 return True
         return False
 
-    @staticmethod
-    def is_in_dead_zone(dt: datetime) -> bool:
-        """Check if current time is in the dead zone (avoid trading)."""
-        est_offset = -5
-        est_hour = (dt.hour + est_offset) % 24
-        est_minute = dt.minute
-        est_minutes_total = est_hour * 60 + est_minute
-
+    @classmethod
+    def is_in_dead_zone(cls, dt: datetime) -> bool:
+        """Check if UTC time is in the New York-time dead zone."""
+        local = cls._to_new_york(dt)
+        minutes = local.hour * 60 + local.minute
         dz = config.DEAD_ZONE
-        dz_start = dz[0] * 60 + dz[1]
-        dz_end = dz[2] * 60 + dz[3]
-        return dz_start <= est_minutes_total < dz_end
+        return dz[0] * 60 + dz[1] <= minutes < dz[2] * 60 + dz[3]

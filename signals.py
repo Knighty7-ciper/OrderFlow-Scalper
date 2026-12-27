@@ -7,6 +7,7 @@ import numpy as np
 import pandas as pd
 import logging
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from typing import List, Optional
 from enum import Enum
 
@@ -86,12 +87,25 @@ class SignalDetector:
         current_price: float,
         tick_df: pd.DataFrame = None,
         dom: DOMSnapshot = None,
+        utc_time: Optional[datetime] = None,
     ) -> List[Signal]:
         """
         Run all detectors on recent footprint bars near key levels.
         Returns all detected signals, sorted by confidence descending.
         """
         signals: List[Signal] = []
+        if utc_time is None:
+            scan_time = datetime.now(timezone.utc)
+        elif utc_time.tzinfo is None:
+            scan_time = utc_time.replace(tzinfo=timezone.utc)
+        else:
+            scan_time = utc_time
+
+        # Session gate first: do not run expensive detectors when trading is blocked.
+        if not SessionManager.can_trade_now(scan_time):
+            log.debug("Session blocked: %s. No signals allowed.", SessionManager.get_session_name(scan_time))
+            return []
+
         proximity = config.PROXIMITY_TICKS * self.tick_size
 
         # Only analyze bars near key levels
@@ -136,34 +150,25 @@ class SignalDetector:
         signals.extend(order_block_signals)
 
         # ── 8. LDP (Liquidity Delta Profiler) Signals ──
-        from datetime import datetime
-        ldp_signals = self._detect_ldp_signals(fp_bars, nearby_levels, datetime.utcnow())
+        ldp_signals = self._detect_ldp_signals(fp_bars, nearby_levels, scan_time)
         signals.extend(ldp_signals)
 
-        # ════════════════════════════════════════════════════════════
-        # SESSION-BASED CONFIDENCE BOOST (CRITICAL)
-        # ════════════════════════════════════════════════════════════
-        # FIRST: Check if we can trade in this session
-        # If NO (Asia/Dead Zone), return empty signal list immediately
-        can_trade = SessionManager.can_trade_now()
-        if not can_trade:
-            log.debug(f"Session blocked: {SessionManager.get_session_name()}. No signals allowed.")
-            return []
-
-        # SECOND: Apply session multiplier to all signals
+        # Apply the session multiplier once, and filter without mutating the list
+        # while iterating over it.
+        boosted_signals: List[Signal] = []
         for signal in signals:
-            base_conf = signal.confidence
-            boosted_conf = SessionManager.apply_session_boost(base_conf)
-            signal.confidence = boosted_conf
-            
-            if signal.confidence == 0.0:
-                # HARD BLOCK - remove this signal
-                signals.remove(signal)
+            signal.confidence = SessionManager.apply_session_boost(signal.confidence, scan_time)
+            if signal.confidence > 0.0:
+                boosted_signals.append(signal)
+        signals = boosted_signals
 
-        # THIRD: Run loss prevention validator on remaining signals
+        # Run loss prevention validator on remaining signals, using the same
+        # timestamp as the signal scan so backtests do not read the wall clock.
         filtered_signals = []
         for signal in signals:
-            result = self.loss_prevention.validate(signal, bar_index=len(fp_bars) - 1, bars=fp_bars)
+            result = self.loss_prevention.validate(
+                signal, bar_index=len(fp_bars) - 1, bars=fp_bars, utc_time=scan_time
+            )
             
             if result.passed:
                 # Add loss prevention details to signal
@@ -388,10 +393,13 @@ class SignalDetector:
                 continue
 
             # Check if imbalance is near a key level (confluence boost)
+            candle_high = imbalance.details.get("candle_high", imbalance.entry_level)
+            candle_low = imbalance.details.get("candle_low", imbalance.entry_level)
+            candle_mid = (candle_high + candle_low) / 2.0
             nearest_level = min(
                 nearby_levels,
-                key=lambda lv: abs(lv - imbalance.mid),
-                default=imbalance.mid,
+                key=lambda lv: abs(lv - candle_mid),
+                default=candle_mid,
             )
 
             direction = "long" if imbalance.direction == ImbalanceDirection.BULLISH else "short"
@@ -477,8 +485,10 @@ class SignalDetector:
         if len(fp_bars) < 5:
             return signals
 
-        # Get all LDP signals from the profiler
+        # Rebuild the profiler from the same footprint window before reading it.
+        self.ldp.process_footprint_bars(fp_bars)
         ldp_all_signals = self.ldp.get_all_signals(len(fp_bars) - 1)
+        current_delta = abs(self.ldp.bars[-1].delta) if self.ldp.bars else 0
         
         for zone, ldp_signal_type in ldp_all_signals:
             # Map LDP signal type to our SignalType
@@ -499,18 +509,14 @@ class SignalDetector:
             else:  # ssl
                 direction = "short"
 
-            # Confidence based on zone health (fresher zones = higher confidence)
+            # Base confidence only. Session boost is applied once in scan_all.
             base_confidence = (zone.health / 100.0) * 0.9  # Max 90%
-            
-            # Session multiplier already applied in scan_all, so just use base
-            session_boost = SessionManager.get_confidence_multiplier(utc_time)
-            final_confidence = base_confidence * session_boost
 
             signals.append(Signal(
                 signal_type=signal_type,
                 direction=direction,
                 key_level=zone.mid,
-                confidence=final_confidence,
+                confidence=base_confidence,
                 bar_time=fp_bars[-1].bar_time,
                 details={
                     "zone_type": zone.zone_type,
@@ -518,6 +524,7 @@ class SignalDetector:
                     "zone_low": zone.low,
                     "zone_health": zone.health,
                     "zone_age": len(fp_bars) - zone.left,
+                    "delta_strength": current_delta,
                     "touched_count": zone.touched_count,
                     "volume_in_zone": zone.volume_in_zone,
                     "ldp_signal_type": ldp_signal_type.value,

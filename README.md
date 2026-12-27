@@ -163,6 +163,8 @@ Records all trades for review:
 pip install MetaTrader5 pandas numpy
 ```
 
+Run these commands from the project folder on Windows. `python main.py` now works directly (it registers the folder as a temporary package, so relative imports no longer fail).
+
 ### Configuration
 
 Edit `config.py`:
@@ -200,12 +202,36 @@ Key parameters to tune:
 ## Usage
 
 ```bash
-# Start the scalper
-python -m order_flow_scalper
-
-# Or from parent directory
-python -m order_flow_scalper.main
+# Start the scalper from the project folder
+python main.py
 ```
+
+The module command `python -m order_flow_scalper` still works only when the project folder is named `order_flow_scalper` and you run it from the parent folder.
+
+### Backtest
+
+Run a repeatable backtest on real Binance BTCUSDT 1-second data (the script downloads the monthly file if it is missing):
+
+```bash
+python backtest.py
+python backtest.py --start 2026-11-02 --end 2026-11-05
+```
+
+The backtest uses the project detectors, fixed SL/TP ticks, 50/30/20 software exits, breakeven, delta-reversal exits, risk limits, spread, and commission. It writes `backtest_results/summary.json` and per-scenario trade CSVs. Results are in R units: 1R is the amount risked by the initial stop. The historical feed is 1-second Binance klines, not true MT5 tick data, and DOM confirmation is unavailable (maximum confluence is 4/5 instead of 5/5).
+
+On BTCUSDm (point size 0.01), the configured 4-tick stop is inside the typical Exness spread (64+ points). The backtest therefore rejects those entries as invalid stops. The low-cost probe (1 point spread, no fees) shows the signal logic alone; it is not the broker cost.
+
+### Multi-instrument backtest
+
+```bash
+python3 multi_backtest.py
+python3 multi_backtest.py --instrument XAUUSD US100 NQ
+python3 multi_backtest.py --reuse-signals
+```
+
+This runs the same rules on gold (XAUUSDm), US100 (USTECm), and an NQ futures proxy. It uses HistData.com bid/ask tick quotes for 1 October to 13 November 2026 and converts them to 1-second mid-price bars. Tick count is used as volume because the files have no trade volume. NQ costs (0.25 tick, $5 per tick, $2.50/lot/side) are applied to Nasdaq 100 cash index ticks, so NQ is a proxy, not true futures data. Results are saved to `backtest_results/multi_summary.json` and `multi_trades_*.csv`.
+
+All tested instruments have the same issue: the 4-tick stop is inside the real broker spread for BTCUSDm, XAUUSDm, and USTECm, so those broker scenarios produce zero valid trades. NQ futures can fill the 4-tick stop, but it loses after a 1-tick spread and commission.
 
 The system will:
 1. Connect to MT5 and subscribe to DOM data
@@ -254,7 +280,7 @@ Set `DRY_RUN = True` in config to log all signals without placing real orders. R
 
 ### Journal Output
 
-All trades saved to `trade_journal.csv` and `trade_journal.db` with: timestamp, symbol, direction, entry/exit prices, volume, P&L, signal type, confirmations, and duration.
+All trades are saved to `trade_journal.csv` in the project folder with: timestamp, symbol, direction, entry/exit prices, volume, P&L, signal type, confirmations, and duration. The journal is written when a position is fully closed. Live mode reads the actual MT5 deals for P&L, commission, fees, and swap.
 
 ---
 

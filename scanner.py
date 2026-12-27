@@ -79,9 +79,8 @@ class Scanner:
         """Execute one analysis cycle.  Returns True if a trade was opened."""
         now = datetime.now(timezone.utc)
 
-        # 0. Manage existing positions first
-        if self.exec.has_open_positions():
-            self._manage_open_positions()
+        # Position management is owned by the Manager thread in main.py.
+        # The scanner only looks for new entries when flat.
 
         # 1. Pre-trade risk check
         can, reason = self.risk.can_trade(now)
@@ -138,6 +137,7 @@ class Scanner:
             key_levels=self._key_levels,
             current_price=current_price,
             tick_df=ticks,
+            utc_time=now,
         )
 
         if not signals:
@@ -250,6 +250,9 @@ class Scanner:
             stop_loss=sl,
             take_profits=tps,
             risk_amount=risk_amount,
+            signal_type=signal.signal_type.value,
+            key_level=signal.key_level,
+            confidence=signal.confidence,
         )
         if pos is None:
             return False
@@ -257,58 +260,6 @@ class Scanner:
         log.info("TRADE OPENED: %s %.2f lots @ %.5f  SL=%.5f  TPs=%s  R:R=%.2f  signal=%s",
                  signal.direction, volume, entry, sl, tps, rr, signal.signal_type.value)
         return True
-
-    # ── Manage Open Positions ──────────────────────
-    def _manage_open_positions(self):
-        """Check TPs, trailing, delta reversal for open positions."""
-        tick = self.puller.get_current_tick()
-        if tick is None:
-            return
-
-        current_price = tick.bid  # use bid for management
-
-        # Check if delta is reversing against us
-        delta_reversing = False
-        for pos in self.exec.get_positions():
-            if self.delta_engine.is_delta_reversing(pos.direction):
-                delta_reversing = True
-                break
-
-        self.exec.manage_positions(current_price, delta_reversing)
-
-        # Check for fully closed positions to journal
-        self._journal_closed_positions(current_price)
-
-    def _journal_closed_positions(self, current_price: float):
-        """If a position has been fully closed, log it to journal."""
-        for pos in self.exec.get_positions():
-            if pos.tp_stage >= 3 and pos.remaining_volume <= 0:
-                pnl = self._estimate_pnl(pos, current_price)
-                self.journal.log_trade(
-                    symbol=config.SYMBOL,
-                    direction=pos.direction,
-                    signal_type="",
-                    key_level=0.0,
-                    confidence=0.0,
-                    entry_price=pos.entry_price,
-                    stop_loss=pos.stop_loss,
-                    take_profits=pos.take_profits,
-                    volume=pos.total_volume,
-                    exit_price=current_price,
-                    pnl=pnl,
-                    risk_amount=pos.risk_amount,
-                    exit_reason=f"TP{pos.tp_stage}",
-                    opened_at=pos.opened_at,
-                )
-                self.risk.record_trade(pnl, pos.risk_amount)
-
-    @staticmethod
-    def _estimate_pnl(pos: ManagedPosition, exit_price: float) -> float:
-        """Rough P&L estimate for dry-run logging."""
-        if pos.direction == "long":
-            return (exit_price - pos.entry_price) * pos.total_volume
-        else:
-            return (pos.entry_price - exit_price) * pos.total_volume
 
     # ── Volume Profile Rebuild ─────────────────────
     def _rebuild_volume_profile(self, ticks: pd.DataFrame):

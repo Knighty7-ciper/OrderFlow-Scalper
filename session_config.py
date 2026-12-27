@@ -12,7 +12,10 @@ This prevents losing $4-12/day in low-probability windows.
 
 from dataclasses import dataclass
 from typing import Dict, Tuple
-from datetime import datetime
+from datetime import datetime, timezone
+from zoneinfo import ZoneInfo
+
+from . import config
 
 
 @dataclass
@@ -93,8 +96,35 @@ class SessionManager:
         can_trade=False,  # Cannot trade, period
     )
 
+    # Crypto can trade outside the London/NY windows. It still gets the
+    # London/NY confidence boost while those windows are active.
+    CRYPTO_24H = SessionConfig(
+        name="Crypto24h",
+        start_hour=0,
+        start_minute=0,
+        end_hour=0,
+        end_minute=0,
+        confidence_multiplier=1.0,
+        min_zone_health=0,
+        min_volume_ratio=1.0,
+        can_trade=True,
+    )
+
     # All sessions in order (check in this order)
     SESSIONS = [LONDON_OPEN, NY_OPEN, DEAD_ZONE, ASIA]
+
+    @staticmethod
+    def _to_new_york(utc_time: datetime = None) -> datetime:
+        """Convert a UTC datetime to New York local time, including DST.
+
+        Naive datetimes are treated as UTC. All session windows use New York
+        local time (EST in winter, EDT in summer).
+        """
+        if utc_time is None:
+            utc_time = datetime.now(timezone.utc)
+        if utc_time.tzinfo is None:
+            utc_time = utc_time.replace(tzinfo=timezone.utc)
+        return utc_time.astimezone(ZoneInfo(config.SESSION_TIMEZONE))
 
     # ═════════════════════════════════════════════════════════════════
     # PUBLIC METHODS
@@ -111,21 +141,22 @@ class SessionManager:
         Returns:
             (session_config, can_trade_bool)
         """
-        if utc_time is None:
-            utc_time = datetime.utcnow()
+        local_time = cls._to_new_york(utc_time)
+        hour = local_time.hour
+        minute = local_time.minute
 
-        # Convert UTC to EST (UTC-5, or -4 during daylight saving)
-        # Simplified: assume EST year-round (UTC-5)
-        est_time = utc_time.replace(tzinfo=None)  # Assume input is already EST
-        hour = est_time.hour
-        minute = est_time.minute
+        # Crypto is 24/7. It keeps the London/NY confidence boost when active.
+        if config.IS_CRYPTO:
+            for session in (cls.LONDON_OPEN, cls.NY_OPEN):
+                if cls._is_in_session(hour, minute, session):
+                    return session, True
+            return cls.CRYPTO_24H, True
 
-        # Check each session in order
+        # Forex: only the defined London/NY windows are tradeable.
         for session in cls.SESSIONS:
             if cls._is_in_session(hour, minute, session):
                 return session, session.can_trade
 
-        # Default: Asia session (default to False if no session matched)
         return cls.ASIA, False
 
     @classmethod

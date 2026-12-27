@@ -171,6 +171,31 @@ class LossPreventionValidator:
 
         return True, f"✓ Zone fresh (age {zone_age} bars, health {zone_health}%)"
 
+    @staticmethod
+    def _bar_number(bar, names, default=0.0) -> float:
+        """Read a numeric field from a dict or a FootprintBar-like object."""
+        for name in names:
+            if isinstance(bar, dict):
+                value = bar.get(name)
+            else:
+                value = getattr(bar, name, None)
+            if value is not None:
+                try:
+                    return float(value)
+                except (TypeError, ValueError):
+                    continue
+        return float(default)
+
+    @classmethod
+    def _bar_volume(cls, bar) -> float:
+        volume = cls._bar_number(bar, ("volume", "tick_volume", "real_volume"), 0.0)
+        if volume > 0:
+            return volume
+        return (
+            cls._bar_number(bar, ("total_buy_vol",), 0.0)
+            + cls._bar_number(bar, ("total_sell_vol",), 0.0)
+        )
+
     def _filter_real_absorption(self, signal, bar_index: int, bars: List) -> tuple:
         """
         FILTER 2: Real absorption or fake ABS trap?
@@ -187,8 +212,8 @@ class LossPreventionValidator:
         if len(bars) < 20:
             return True, "Not enough bars, skip volume check"
 
-        current_vol = bars[-1].get("volume", 0) if isinstance(bars[-1], dict) else 0
-        avg_vol = sum(b.get("volume", 0) if isinstance(b, dict) else 0 for b in bars[-20:]) / 20
+        current_vol = self._bar_volume(bars[-1])
+        avg_vol = sum(self._bar_volume(b) for b in bars[-20:]) / 20
         vol_ratio = current_vol / avg_vol if avg_vol > 0 else 0
 
         if vol_ratio < 1.5:
@@ -290,17 +315,10 @@ class LossPreventionValidator:
         total_vol = 0.0
 
         for bar in bars[-self.vwap_period:]:
-            if isinstance(bar, dict):
-                high = bar.get("high", 0)
-                low = bar.get("low", 0)
-                close = bar.get("close", 0)
-                volume = bar.get("volume", 0)
-            else:
-                # Assume bar object with attributes
-                high = getattr(bar, "high", 0)
-                low = getattr(bar, "low", 0)
-                close = getattr(bar, "close", 0)
-                volume = getattr(bar, "volume", 0)
+            high = self._bar_number(bar, ("high", "bar_high"), 0.0)
+            low = self._bar_number(bar, ("low", "bar_low"), 0.0)
+            close = self._bar_number(bar, ("close", "bar_close"), 0.0)
+            volume = self._bar_volume(bar)
 
             tp = (high + low + close) / 3.0
             tp_vol += tp * volume
